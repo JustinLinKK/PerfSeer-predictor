@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import math
 import operator
 import sys
@@ -16,7 +17,7 @@ import networkx as nx
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.fx import GraphModule, Node, symbolic_trace
+from torch.fx import GraphModule, Node, Tracer
 from torch.fx.passes.shape_prop import ShapeProp
 
 
@@ -66,17 +67,62 @@ class UnsupportedOpError(RuntimeError):
     """Raised when a traced source model uses an op outside v1 coverage."""
 
 
+class _TrustedTimmTracer(Tracer):
+    """Keep timm's dynamic SAME convolution intact for shape propagation."""
+
+    def is_leaf_module(self, module: nn.Module, qualified_name: str) -> bool:
+        if (
+            isinstance(module, nn.Conv2d)
+            and type(module).__module__ == "timm.layers.conv2d_same"
+            and type(module).__name__ == "Conv2dSame"
+        ):
+            return True
+        return super().is_leaf_module(module, qualified_name)
+
+
+def _concrete_forward_defaults(model: nn.Module, input_count: int) -> dict[str, bool | None]:
+    """Bind unused Boolean/None defaults rather than turning them into FX proxies."""
+
+    try:
+        parameters = list(inspect.signature(model.forward).parameters.values())
+    except (TypeError, ValueError):
+        return {}
+    if input_count > len(parameters) or any(
+        parameter.kind not in {inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD}
+        for parameter in parameters
+    ):
+        return {}
+    defaults = parameters[input_count:]
+    if not all(parameter.default is None or isinstance(parameter.default, bool) for parameter in defaults):
+        return {}
+    return {parameter.name: parameter.default for parameter in defaults}
+
+
+def _trace_model(model: nn.Module, *, concrete_args: dict[str, bool | None]) -> GraphModule:
+    return GraphModule(model, _TrustedTimmTracer().trace(model, concrete_args=concrete_args))
+
+
 def convert_source_to_networkx(spec: SourceModelSpec) -> nx.DiGraph:
     """Trace ``spec`` and return a feature-bearing PerfSeer compute graph."""
 
     model = _load_source_model(spec)
-    example_inputs = _example_inputs(spec)
+    concrete_args = _concrete_forward_defaults(model, len(spec.input_shapes))
+    concrete_values = tuple(concrete_args.values())
     try:
-        traced = symbolic_trace(model)
-        with torch.no_grad():
-            ShapeProp(traced).propagate(*example_inputs)
+        traced = _trace_model(model, concrete_args=concrete_args)
     except Exception as exc:
         raise RuntimeError(f"failed to trace and shape-propagate {spec.entry!r}: {exc}") from exc
+    try:
+        with torch.no_grad():
+            ShapeProp(traced.to("meta")).propagate(*_example_inputs(spec, device="meta"), *concrete_values)
+    except Exception:
+        # A few operators have no meta implementation; retain the old CPU path.
+        try:
+            traced = _trace_model(_load_source_model(spec), concrete_args=concrete_args)
+            with torch.no_grad():
+                ShapeProp(traced).propagate(*_example_inputs(spec), *concrete_values)
+        except Exception as exc:
+            raise RuntimeError(f"failed to trace and shape-propagate {spec.entry!r}: {exc}") from exc
     return _fx_to_networkx(traced)
 
 
@@ -237,7 +283,7 @@ def _resolve_attr(module: ModuleType, dotted: str) -> Any:
     return value
 
 
-def _example_inputs(spec: SourceModelSpec) -> tuple[torch.Tensor, ...]:
+def _example_inputs(spec: SourceModelSpec, *, device: str = "cpu") -> tuple[torch.Tensor, ...]:
     if not spec.input_shapes:
         raise ValueError("SourceModelSpec.input_shapes must contain at least one shape")
     dtypes = spec.input_dtypes or ("float32",)
@@ -254,7 +300,7 @@ def _example_inputs(spec: SourceModelSpec) -> tuple[torch.Tensor, ...]:
         dims = tuple(int(dim) for dim in shape)
         if any(dim <= 0 for dim in dims):
             raise ValueError(f"input shape dimensions must be positive: {shape!r}")
-        tensors.append(torch.zeros(dims, dtype=dtype, device=torch.device("cpu")))
+        tensors.append(torch.zeros(dims, dtype=dtype, device=torch.device(device)))
     return tuple(tensors)
 
 
@@ -315,13 +361,15 @@ def _classify_node(node: Node, modules: dict[str, nn.Module]) -> str | None:
             return "Silu"
         if isinstance(module, nn.Sigmoid):
             return "Sigmoid"
+        if isinstance(module, nn.Softmax):
+            return "Softmax"
         if isinstance(module, nn.Hardswish):
             return "HardSwish"
         if isinstance(module, nn.Hardsigmoid):
             return "HardSigmoid"
         if isinstance(module, nn.Tanh):
             return "Tanh"
-        if isinstance(module, nn.BatchNorm2d):
+        if isinstance(module, (nn.BatchNorm1d, nn.BatchNorm2d)):
             return "BatchNormalization"
         if isinstance(module, nn.LayerNorm):
             return "LayerNormalization"
@@ -362,8 +410,14 @@ def _classify_node(node: Node, modules: dict[str, nn.Module]) -> str | None:
             return "Silu"
         if target is F.softmax or name == "softmax":
             return "Softmax"
+        if target is F.scaled_dot_product_attention or name == "scaled_dot_product_attention":
+            return "Attention"
         if target is torch.cat or name == "cat":
             return "Concat"
+        if target is torch.roll or name == "roll":
+            # Roll reorders tensor data without arithmetic; Transpose is the
+            # closest existing feature family and retains its output bytes.
+            return "Transpose"
         if target is torch.flatten or name == "flatten":
             return "Flatten"
         if target in {operator.add, torch.add} or name == "add":
@@ -607,7 +661,14 @@ def _flops_for_node(
             batch = int(math.prod(lhs[:-2])) if len(lhs) > 2 else 1
             return int(2 * batch * lhs[-2] * lhs[-1] * rhs[-1])
         return int(2 * output_elems)
-    if op_type in {"Attention", "MultiHeadAttention"}:
+    if op_type == "Attention":
+        query_shape = _shape(input_metas[0])
+        key_shape = _shape(input_metas[1]) if len(input_metas) > 1 else ()
+        if len(query_shape) >= 3 and len(key_shape) >= 3:
+            leading = math.prod(query_shape[:-2])
+            return int(4 * leading * query_shape[-2] * key_shape[-2] * query_shape[-1])
+        return int(4 * output_elems)
+    if op_type == "MultiHeadAttention":
         batch = output_shape[0] if output_shape else 1
         seq = output_shape[1] if len(output_shape) >= 3 else 1
         dim = output_shape[-1] if output_shape else 1
@@ -637,7 +698,7 @@ def _weight_size(
     module = modules.get(str(node.target)) if node.op == "call_module" else None
     if isinstance(module, (nn.Conv2d, nn.ConvTranspose2d)):
         return int(module.weight.numel() + (module.bias.numel() if module.bias is not None else 0))
-    if isinstance(module, (nn.BatchNorm2d, nn.LayerNorm, nn.GroupNorm)):
+    if isinstance(module, (nn.BatchNorm1d, nn.BatchNorm2d, nn.LayerNorm, nn.GroupNorm)):
         return int(sum(param.numel() for param in module.parameters()))
     if isinstance(module, nn.Embedding):
         return int(module.weight.numel())
@@ -773,9 +834,16 @@ def _is_passthrough(node: Node, modules: dict[str, nn.Module]) -> bool:
     if node.op == "call_function":
         target = node.target
         name = _target_name(target)
-        return target in {F.dropout, torch.dropout, torch.squeeze, torch.unsqueeze, F.pad} or name in {"dropout", "squeeze", "unsqueeze", "pad"}
+        return (
+            target in {F.dropout, torch.dropout, torch.squeeze, torch.unsqueeze, F.pad}
+            or name in {"dropout", "squeeze", "unsqueeze", "pad"}
+            or (
+                name == "stochastic_depth"
+                and str(getattr(target, "__module__", "")).startswith("torchvision.ops")
+            )
+        )
     if node.op == "call_method":
-        return str(node.target) in {"contiguous", "clone", "detach", "to", "type", "float", "squeeze", "unsqueeze", "chunk", "split"}
+        return str(node.target) in {"contiguous", "clone", "detach", "to", "type", "float", "squeeze", "unsqueeze", "expand", "chunk", "split", "unbind"}
     return False
 
 

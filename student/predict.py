@@ -96,9 +96,20 @@ class SeerPredictor:
         graph = convert_source_to_networkx(spec)
         xo, xc, ei, ec, gc = P.featurize_graph(graph)
         st = self.stats
-        x = np.concatenate([xo, (xc - st["x_mean"]) / st["x_std"]], 1).astype(np.float32)
-        e = ((ec - st["e_mean"]) / st["e_std"]).astype(np.float32) if ec.shape[0] else np.zeros((0, 3), np.float32)
-        g = ((gc - st["g_mean"]) / st["g_std"]).astype(np.float32)
+
+        def normalize(values, key):
+            mean = np.asarray(st[f"{key}_mean"])
+            std = np.asarray(st[f"{key}_std"])
+            scaled = (values - mean) / std
+            # Cache builders add 1e-6 to every standard deviation.  A stored
+            # value of 1e-6 means this feature never varied in training; its
+            # only in-distribution normalized value is zero.
+            constant = np.isclose(std, 1e-6, rtol=1e-5, atol=0)
+            return np.where(constant, 0.0, scaled).astype(np.float32)
+
+        x = np.concatenate([xo, normalize(xc, "x")], 1).astype(np.float32)
+        e = normalize(ec, "e") if ec.shape[0] else np.zeros((0, 3), np.float32)
+        g = normalize(gc, "g")
         oh = np.zeros(len(P.PRECISIONS), np.float32)
         oh[P.PREC_INDEX[precision]] = 1.0
         u = np.concatenate([g, oh]).astype(np.float32)[None, :]
